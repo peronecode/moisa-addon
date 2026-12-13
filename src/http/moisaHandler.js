@@ -1,9 +1,87 @@
 const addonInterface = require('../addon');
 const { log, logError } = require('../utils/logger');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const axios = require('axios');
 const { pipeline } = require('stream/promises');
+
+function timingSafeEqualStr(a, b) {
+  const bufA = Buffer.from(String(a), 'utf8');
+  const bufB = Buffer.from(String(b), 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+// In-memory rate limiter for failed MOISA_SECRET attempts (100/min per IP).
+const AUTH_RATE_LIMIT_MAX = 100;
+const AUTH_RATE_LIMIT_WINDOW_MS = 60 * 1000;
+const failedAuthAttempts = new Map();
+
+function isPrivateOrLoopbackIp(ip) {
+  if (!ip) return false;
+  const clean = ip.replace(/^::ffff:/, '');
+  if (clean === '127.0.0.1' || clean === '::1') return true;
+  if (clean.startsWith('10.') || clean.startsWith('192.168.')) return true;
+  const m = clean.match(/^172\.(\d+)\./);
+  if (m) {
+    const second = Number(m[1]);
+    if (second >= 16 && second <= 31) return true;
+  }
+  return false;
+}
+
+function getClientIp(req) {
+  const remote = (req.socket && req.socket.remoteAddress) || 'unknown';
+  if (isPrivateOrLoopbackIp(remote)) {
+    const xff = req.headers['x-forwarded-for'];
+    if (typeof xff === 'string' && xff.trim()) {
+      const parts = xff.split(',').map((s) => s.trim()).filter(Boolean);
+      if (parts.length) return parts[parts.length - 1];
+    }
+    const realIp = req.headers['x-real-ip'];
+    if (typeof realIp === 'string' && realIp.trim()) {
+      return realIp.trim();
+    }
+  }
+  return remote;
+}
+
+function getAuthRateLimitStatus(ip, now) {
+  const entry = failedAuthAttempts.get(ip);
+  if (!entry) return { limited: false, retryAfterSec: 0 };
+  if (now >= entry.resetAt) {
+    failedAuthAttempts.delete(ip);
+    return { limited: false, retryAfterSec: 0 };
+  }
+  if (entry.count >= AUTH_RATE_LIMIT_MAX) {
+    return {
+      limited: true,
+      retryAfterSec: Math.max(1, Math.ceil((entry.resetAt - now) / 1000))
+    };
+  }
+  return { limited: false, retryAfterSec: 0 };
+}
+
+function recordFailedAuthAttempt(ip, now) {
+  if (failedAuthAttempts.size > 1000) {
+    for (const [key, val] of failedAuthAttempts) {
+      if (now >= val.resetAt) failedAuthAttempts.delete(key);
+    }
+    if (failedAuthAttempts.size > 5000) {
+      failedAuthAttempts.clear();
+    }
+  }
+  const entry = failedAuthAttempts.get(ip);
+  if (!entry || now >= entry.resetAt) {
+    failedAuthAttempts.set(ip, {
+      count: 1,
+      resetAt: now + AUTH_RATE_LIMIT_WINDOW_MS
+    });
+  } else {
+    entry.count += 1;
+  }
+}
 
 /**
  * Decode a `config=<base64>` query parameter into a plain object.
@@ -42,7 +120,7 @@ module.exports = async (req, res) => {
   const baseUrl = `${baseProto}://${baseHost}`;
 
   // Normalized path relative to the API root, e.g. "/manifest.json".
-  const pathname = fullUrl.pathname.replace(/^\/api\/moisa/, '') || '/';
+  let pathname = fullUrl.pathname.replace(/^\/api\/moisa/, '') || '/';
   const query = Object.fromEntries(fullUrl.searchParams.entries());
 
   // CORS – needed for Stremio Web.
@@ -59,11 +137,10 @@ module.exports = async (req, res) => {
     return;
   }
 
-  // ---------------------------------------------------------------------------
-  // Favicon: /favicon.ico -> 32x32 PNG icon used in the browser tab.
-  // ---------------------------------------------------------------------------
-
-  if (pathname === '/favicon.ico') {
+  // Optional secret path prefix gate (MOISA_SECRET).
+  // Public routes: /, /config, /configure, /favicon.ico.
+  // All other routes require `/<MOISA_SECRET>/...` when MOISA_SECRET is set.
+  const serveFavicon = () => {
     const faviconPath = path.join(
       __dirname,
       '..',
@@ -88,7 +165,93 @@ module.exports = async (req, res) => {
       });
       stream.pipe(res);
     });
+  };
 
+  const accessSecret = (process.env.MOISA_SECRET || '').trim();
+
+  const serveConfigurePage = () => {
+    const htmlPath = path.join(__dirname, 'configure.html');
+    fs.readFile(htmlPath, 'utf8', (err, content) => {
+      if (err) {
+        logError('Failed to read configure.html', {
+          message: err.message || String(err),
+          stack: err.stack
+        });
+        res.statusCode = 500;
+        res.end('Internal server error');
+        return;
+      }
+
+      const rendered = content
+        .replace(
+          '__MOISA_SECRET_HIDDEN__',
+          accessSecret ? '' : ' hidden'
+        )
+        .replace(
+          '__MOISA_SECRET_REQUIRED__',
+          accessSecret ? 'true' : 'false'
+        );
+
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.statusCode = 200;
+      res.end(rendered);
+    });
+  };
+
+  if (pathname === '/favicon.ico') {
+    serveFavicon();
+    return;
+  }
+
+  if (pathname === '/' || pathname === '/config' || pathname === '/configure') {
+    serveConfigurePage();
+    return;
+  }
+
+  let secretPathPrefix = '';
+  if (accessSecret) {
+    const now = Date.now();
+    const clientIp = getClientIp(req);
+    const rateStatus = getAuthRateLimitStatus(clientIp, now);
+    if (rateStatus.limited) {
+      res.setHeader('Retry-After', String(rateStatus.retryAfterSec));
+      res.statusCode = 429;
+      res.end(JSON.stringify({ err: 'too many requests' }));
+      return;
+    }
+
+    const segments = pathname.split('/');
+    const candidateRaw = segments[1] || '';
+    let candidate = candidateRaw;
+    try {
+      candidate = decodeURIComponent(candidateRaw);
+    } catch {
+      recordFailedAuthAttempt(clientIp, now);
+      res.statusCode = 404;
+      res.end(JSON.stringify({ err: 'not found' }));
+      return;
+    }
+
+    if (!candidate || !timingSafeEqualStr(candidate, accessSecret)) {
+      recordFailedAuthAttempt(clientIp, now);
+      res.statusCode = 404;
+      res.end(JSON.stringify({ err: 'not found' }));
+      return;
+    }
+
+    secretPathPrefix = `/${encodeURIComponent(accessSecret)}`;
+    pathname = '/' + segments.slice(2).join('/');
+  }
+
+  const publicBaseUrl = `${baseUrl}${secretPathPrefix}`;
+
+  if (pathname === '/favicon.ico') {
+    serveFavicon();
+    return;
+  }
+
+  if (pathname === '/' || pathname === '/config' || pathname === '/configure') {
+    serveConfigurePage();
     return;
   }
 
@@ -134,41 +297,16 @@ module.exports = async (req, res) => {
   }
 
   // ---------------------------------------------------------------------------
-  // Configuration page – HTML UI used in the browser to generate the addon URL.
-  // HTML is kept in a separate file (`configure.html`) to avoid inline markup.
-  // ---------------------------------------------------------------------------
-
-  if (pathname === '/config' || pathname === '/configure') {
-    const htmlPath = path.join(__dirname, 'configure.html');
-    fs.readFile(htmlPath, 'utf8', (err, content) => {
-      if (err) {
-        logError('Failed to read configure.html', {
-          message: err.message || String(err),
-          stack: err.stack
-        });
-        res.statusCode = 500;
-        res.end('Internal server error');
-        return;
-      }
-
-      res.setHeader('Content-Type', 'text/html; charset=utf-8');
-      res.statusCode = 200;
-      res.end(content);
-    });
-    return;
-  }
-
-  // ---------------------------------------------------------------------------
   // Manifest
   // ---------------------------------------------------------------------------
 
-  if (pathname === '/' || pathname === '/manifest.json') {
+  if (pathname === '/manifest.json') {
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.statusCode = 200;
     const manifest = {
       ...addonInterface.manifest,
       // Use a single static 256x256 PNG icon for the addon logo.
-      logo: `${baseUrl}/assets/moisa-addon-icon-256.png`
+      logo: `${publicBaseUrl}/assets/moisa-addon-icon-256.png`
     };
     res.end(JSON.stringify(manifest));
     return;
@@ -190,13 +328,6 @@ module.exports = async (req, res) => {
     const rawId = parts[2].replace(/\.json$/, '');
     const id = decodeURIComponent(rawId);
 
-    const proto =
-      req.headers['x-forwarded-proto'] || req.connection.encrypted
-        ? 'https'
-        : 'http';
-    const host = req.headers.host;
-    const baseUrl = `${proto}://${host}`;
-
     const cfg = decodeConfig(query);
     const extra = {
       ...(query || {}),
@@ -210,13 +341,16 @@ module.exports = async (req, res) => {
       ...(cfg && cfg.torrentioPathPrefix
         ? { torrentioPathPrefix: cfg.torrentioPathPrefix }
         : {}),
-      _base: baseUrl
+      _base: publicBaseUrl
     };
 
     const loggedExtra = { ...extra };
     delete loggedExtra.config;
     delete loggedExtra.torrserverUser;
     delete loggedExtra.torrserverPass;
+    if (accessSecret) {
+      loggedExtra._base = `${baseUrl}/[REDACTED]`;
+    }
     log('HTTP /stream', { type, id, extra: loggedExtra });
 
     try {

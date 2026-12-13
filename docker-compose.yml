@@ -18,4 +18,6 @@ services:
     environment:
       - TORRENTIO_BASE=https://torrentio.strem.fun
       - PORT=8080
+      # Optional: require /<MOISA_SECRET>/... prefix on all routes to keep the addon private
+      # - MOISA_SECRET=replace-with-long-random-secret
     restart: unless-stopped

@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <title>Moisa – Configuration</title>
-    <link rel="icon" type="image/png" sizes="32x32" href="/favicon.ico" />
+    <link rel="icon" type="image/png" sizes="32x32" href="favicon.ico" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <style>
       body {
@@ -92,6 +92,17 @@
         border-radius: 4px;
         font-size: 12px;
       }
+      .status {
+        margin-top: 10px;
+        font-size: 13px;
+        min-height: 18px;
+      }
+      .status.error {
+        color: #ff6b6b;
+      }
+      .status.ok {
+        color: #51cf66;
+      }
     </style>
   </head>
   <body>
@@ -101,6 +112,16 @@
         Generate a Stremio addon URL with configuration encoded as
         <code>config=&lt;base64&gt;</code>.
       </p>
+      <div id="access-secret-field" class="field"__MOISA_SECRET_HIDDEN__>
+        <label for="accessSecret">Access secret</label>
+        <input
+          id="accessSecret"
+          type="password"
+          autocomplete="off"
+          placeholder="Enter access secret"
+        />
+      </div>
+
       <div class="field">
         <label for="torrserver">TorrServer URL</label>
         <input
@@ -130,6 +151,7 @@
       </div>
 
       <button id="generate-btn" type="button">Generate addon URL</button>
+      <div id="status-msg" class="status" role="status" aria-live="polite"></div>
 
       <div class="output-label">
         <label for="addon-url">Addon URL</label>
@@ -140,7 +162,7 @@
       <br />
       <br />
       <p>
-        Moisa addon version: <strong>1.2.0</strong>
+        Moisa addon version: <strong>1.3.0</strong>
         <br />
         Collaborate or report issues on
         <a
@@ -161,31 +183,53 @@
         }
 
         function getBasePath() {
-          return window.location.pathname.replace(/\/(config|configure)\/?$/, '');
+          return window.location.pathname
+            .replace(/\/(config|configure)\/?$/, '')
+            .replace(/\/+$/, '');
         }
 
-        function buildManifestUrl(cfg) {
-          var b64 = b64Utf8(JSON.stringify(cfg));
-          return (
-            window.location.origin +
-            getBasePath() +
-            '/manifest.json?config=' +
-            encodeURIComponent(b64)
-          );
+        function buildManifestBaseUrl(secret) {
+          var basePath = getBasePath();
+          if (secret) {
+            var encoded = '/' + encodeURIComponent(secret);
+            if (!basePath.endsWith(encoded)) {
+              basePath = basePath + encoded;
+            }
+          }
+          return window.location.origin + basePath + '/manifest.json';
         }
+
+        function buildManifestUrl(cfg, secret) {
+          var url = buildManifestBaseUrl(secret);
+          if (Object.keys(cfg).length) {
+            var b64 = b64Utf8(JSON.stringify(cfg));
+            url += '?config=' + encodeURIComponent(b64);
+          }
+          return url;
+        }
+
+        var SECRET_REQUIRED = __MOISA_SECRET_REQUIRED__;
 
         document.addEventListener('DOMContentLoaded', function () {
+          var secretInput = document.getElementById('accessSecret');
           var torr = document.getElementById('torrserver');
           var user = document.getElementById('torrserverUser');
           var pass = document.getElementById('torrserverPass');
           var prefix = document.getElementById('torrentioPrefix');
           var out = document.getElementById('addon-url');
+          var statusEl = document.getElementById('status-msg');
           var gen = document.getElementById('generate-btn');
           var install = document.getElementById('install-btn');
 
-          gen.addEventListener('click', function () {
+          function setStatus(msg, kind) {
+            statusEl.textContent = msg || '';
+            statusEl.className = 'status' + (kind ? ' ' + kind : '');
+          }
+
+          gen.addEventListener('click', async function () {
             console.log('[moisa] generate clicked');
 
+            var secret = SECRET_REQUIRED ? secretInput.value.trim() : '';
             var cfg = {};
             if (torr.value.trim()) cfg.torrserver = torr.value.trim();
             if (user.value) cfg.torrserverUser = user.value;
@@ -193,12 +237,46 @@
             if (prefix.value.trim())
               cfg.torrentioPathPrefix = prefix.value.trim();
 
-            if (!Object.keys(cfg).length) {
-              alert('Enter at least one option');
-              return;
+            if (SECRET_REQUIRED) {
+              var manifestCheckUrl = buildManifestBaseUrl(secret);
+              gen.disabled = true;
+              setStatus('Validating access secret...', '');
+
+              try {
+                var resp = await fetch(manifestCheckUrl, { cache: 'no-store' });
+                if (!resp.ok) {
+                  out.value = '';
+                  if (resp.status === 429) {
+                    setStatus(
+                      'Too many failed attempts. Please wait a minute and try again.',
+                      'error'
+                    );
+                  } else {
+                    setStatus(
+                      secret
+                        ? 'Invalid access secret.'
+                        : 'Access secret is required.',
+                      'error'
+                    );
+                  }
+                  return;
+                }
+              } catch (err) {
+                out.value = '';
+                setStatus('Failed to reach server to validate secret.', 'error');
+                return;
+              } finally {
+                gen.disabled = false;
+              }
             }
 
-            out.value = buildManifestUrl(cfg);
+            out.value = buildManifestUrl(cfg, secret);
+            setStatus(
+              SECRET_REQUIRED
+                ? 'Valid! Addon URL generated.'
+                : 'Addon URL generated.',
+              'ok'
+            );
             out.focus();
             out.select();
           });

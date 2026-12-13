@@ -30,7 +30,7 @@ const TORRENTIO_TIMEOUT_MS =
 
 const builder = new addonBuilder({
   id: 'org.stremio.moisa.addon',
-  version: '1.2.0',
+  version: '1.3.0',
   name: 'Moisa',
   description:
     'Simple addon: fetches torrents from Torrentio and redirects playback to a local TorrServer instance.',
@@ -283,14 +283,29 @@ builder.defineStreamHandler(async ({ type, id, extra }) => {
     // Determine the base URL of this addon (used for proxy /play URLs).
     // Prefer an explicit environment override (e.g. SELF_BASE_URL=https://moisa.fun/api/moisa)
     // and only fall back to the value forwarded from the HTTP layer.
-    const selfBase =
+    const accessSecret = (process.env.MOISA_SECRET || '').trim();
+    const secretSuffix = accessSecret
+      ? `/${encodeURIComponent(accessSecret)}`
+      : '';
+    let selfBase =
       process.env.SELF_BASE_URL || (extra && extra._base) || null;
+    if (selfBase && secretSuffix) {
+      const normalized = selfBase.replace(/\/+$/, '');
+      if (!normalized.endsWith(secretSuffix)) {
+        selfBase = `${normalized}${secretSuffix}`;
+      }
+    }
+
+    const loggedSelfBase =
+      selfBase && secretSuffix && selfBase.endsWith(secretSuffix)
+        ? `${selfBase.slice(0, -secretSuffix.length)}/[REDACTED]`
+        : selfBase;
 
     log('Resolved bases for stream handler', {
       type,
       id,
       torrServerBase,
-      selfBase
+      selfBase: loggedSelfBase
     });
 
     // 1. Ask Torrentio for available torrents. Allow override of the
